@@ -109,7 +109,7 @@ To skip an app, add its key from `/api/apps` and the reason to `scripts/excludes
 
 ## Running against an existing instance in Jenkins
 
-[e2e-tests-custom](https://ci.dhis2.org/job/e2e-tests-custom/) runs [jenkinsfiles/custom](jenkinsfiles/custom) against an instance it doesn't create, e.g. one deployed by hand on IM. It does what the scheduled job does once its instance is ready: generate analytics, update Capture and Line Listing from the App Hub, initialize the data (see [Minimal vs full run](#minimal-vs-full-run)) and run the tests. Failed tests make the build unstable, the Allure report is attached to the build.
+[e2e-tests-custom](https://ci.dhis2.org/job/e2e-tests-custom/) runs [Jenkinsfile.custom](Jenkinsfile.custom) against an instance it doesn't create, e.g. one deployed by hand on IM. It does what the scheduled job does once its instance is ready: generate analytics, update Capture and Line Listing from the App Hub, initialize the data (see [Minimal vs full run](#minimal-vs-full-run)) and run the tests. Failed tests make the build unstable, the Allure report is attached to the build.
 
 | Parameter | Default | Description |
 | --- | --- | --- |

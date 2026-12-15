@@ -2,7 +2,7 @@
 
 import groovy.transform.Field
 
-// Runs the tests against an existing DHIS2 instance. It does what ../Jenkinsfile does once it has
+// Runs the tests against an existing DHIS2 instance. It does what Jenkinsfile does once it has
 // created its own instance: generate analytics, update apps from the App Hub, initialize the test
 // data and run the tests. See "Running against an existing instance in Jenkins" in the README.
 
