@@ -122,7 +122,9 @@ To skip an app, add its key from `/api/apps` and the reason to `scripts/excludes
 | `UPDATE_APPS` | `true` | Turn off to test the apps bundled with the instance |
 | `TAGS` | | e.g. `smoke`. Empty: all tests |
 
-The job loads the file from `master` with "Pipeline script from SCM" and checks out `TEST_BRANCH` for the tests. Jenkins learns the parameters from the file, so the first build after they change runs with the old ones and stops in "Check instance". Build again with the new parameters.
+The job loads the file from `master` with "Pipeline script from SCM" and checks out `TEST_BRANCH` for the tests. Jenkins learns the parameters from the file, so the first build after they change runs with the old ones and stops in "Claim instance". Build again with the new parameters.
+
+Builds against different instances run at the same time. A build against an instance that another running build is testing stops in "Claim instance", as their analytics generation, app installs and Android settings resets would break each other's tests.
 
 ## Reporting
 
