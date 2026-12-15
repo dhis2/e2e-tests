@@ -107,6 +107,23 @@ What is lost: a bug caused by one object's specific configuration (for example o
 
 To skip an app, add its key from `/api/apps` and the reason to `scripts/excludes.json`.
 
+## Running against an existing instance in Jenkins
+
+[e2e-tests-custom](https://ci.dhis2.org/job/e2e-tests-custom/) runs [jenkinsfiles/custom](jenkinsfiles/custom) against an instance it doesn't create, e.g. one deployed by hand on IM. It does what the scheduled job does once its instance is ready: generate analytics, update Capture and Line Listing from the App Hub, initialize the data (see [Minimal vs full run](#minimal-vs-full-run)) and run the tests. Failed tests make the build unstable, the Allure report is attached to the build.
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `INSTANCE_URL` | | e.g. `https://play.im.dhis2.org/dev`. A URL copied from the browser works too: `/login/`, app paths, queries and fragments are removed |
+| `DHIS2_USERNAME` | `admin` | Needs `F_PERFORM_MAINTENANCE` for analytics and app management for the app update |
+| `DHIS2_PASSWORD` | `district` | Only used in shell steps without xtrace, so it isn't printed in the log |
+| `TEST_BRANCH` | | Empty: `v<major>` of the instance version (`v42` for `2.42.3`), or `master` if that branch doesn't exist |
+| `RUN_ALL` | `false` | Open every object instead of the minimal set |
+| `ANALYTICS` | `if_missing` | `if_missing`: only when the instance never generated analytics tables. `always` or `skip` |
+| `UPDATE_APPS` | `true` | Turn off to test the apps bundled with the instance |
+| `TAGS` | | e.g. `smoke`. Empty: all tests |
+
+The job loads the file from `master` with "Pipeline script from SCM" and checks out `TEST_BRANCH` for the tests. Jenkins learns the parameters from the file, so the first build after they change runs with the old ones and stops in "Check instance". Build again with the new parameters.
+
 ## Reporting
 
 ### Allure
