@@ -1,0 +1,224 @@
+@Library('pipeline-library') _ // NOSONAR
+
+import groovy.transform.Field
+
+// Runs the tests against an existing DHIS2 instance. It does what Jenkinsfile does once it has
+// created its own instance: generate analytics, update apps from the App Hub, initialize the test
+// data and run the tests. See "Running against an existing instance in Jenkins" in the README.
+
+@Field final String GIT_URL = 'https://github.com/dhis2/e2e-tests'
+@Field final String ALLURE_RESULTS_DIR = 'reports/allure-results'
+
+// The instance's base URL from a URL copied from the browser, e.g. https://play.im.dhis2.org/dev/login/
+String instanceBaseUrl(String url) {
+  return url.trim()
+    .replaceFirst(/[?#].*$/, '')
+    .replaceFirst(/\/(login|dhis-web-[\w-]+|api|apps)(\/.*)?$/, '')
+    .replaceFirst(/\/+$/, '')
+}
+
+// A running build of this job that tests the instance at baseUrl. Builds set BASE_URL in their first
+// stage, before they wait for an agent, so of two builds started together the earlier one has
+// normally set it by the time the later one looks.
+def buildTestingInstance(String baseUrl) {
+  for (def run = currentBuild.previousBuildInProgress; run != null; run = run.previousBuildInProgress) {
+    if (run.buildVariables.BASE_URL == baseUrl) {
+      return run
+    }
+  }
+  return null
+}
+
+// sh without xtrace, so the commands using DHIS2_PASSWORD don't print it in the log.
+def quietSh(String script, boolean returnStdout = false) {
+  return sh(script: 'set +x\n' + script, returnStdout: returnStdout)
+}
+
+pipeline {
+  // Allocated in the Run stage, after Claim instance
+  agent none
+
+  options {
+    ansiColor('xterm')
+    // Checkout checks out TEST_BRANCH instead
+    skipDefaultCheckout()
+    timeout(time: 3, unit: 'HOURS')
+  }
+
+  parameters {
+    string(name: 'INSTANCE_URL', defaultValue: '', description: 'URL of the DHIS2 instance, e.g. https://play.im.dhis2.org/dev. A trailing /login/ or app path is removed.')
+    string(name: 'DHIS2_USERNAME', defaultValue: 'admin', description: 'User that prepares the instance and runs the tests. Needs F_PERFORM_MAINTENANCE and app management.')
+    password(name: 'DHIS2_PASSWORD', defaultValue: 'district', description: 'Password of DHIS2_USERNAME.')
+    string(name: 'TEST_BRANCH', defaultValue: '', description: 'e2e-tests branch to run. Empty: the branch of the instance version, e.g. v42 for 2.42.3, or master if there is none.')
+    booleanParam(name: 'RUN_ALL', defaultValue: false, description: 'Open every dashboard, visualization, map, etc. instead of the minimal set.')
+    choice(name: 'ANALYTICS', choices: ['if_missing', 'always', 'skip'], description: 'Generate analytics tables before the tests. if_missing: only when they were never generated on the instance.')
+    booleanParam(name: 'UPDATE_APPS', defaultValue: true, description: 'Update Capture and Line Listing to the latest compatible App Hub versions, as the e2e-tests job does.')
+    string(name: 'TAGS', defaultValue: '', description: 'Only run the tests with these tags, e.g. smoke. Empty: all tests.')
+  }
+
+  stages {
+    // Builds can run at the same time, but not against the same instance: their analytics generation,
+    // app installs and Android settings resets would interfere with each other's tests.
+    stage('Claim instance') {
+      steps {
+        script {
+          String baseUrl = instanceBaseUrl(params.INSTANCE_URL ?: '')
+          if (!baseUrl) {
+            error('Set INSTANCE_URL, e.g. https://play.im.dhis2.org/dev')
+          }
+
+          def other = buildTestingInstance(baseUrl)
+          if (other != null) {
+            currentBuild.description = "Not run: build ${other.number} is testing ${baseUrl}"
+            error("Build ${other.number} is already testing ${baseUrl}: ${other.absoluteUrl}")
+          }
+          env.BASE_URL = baseUrl
+        }
+      }
+    }
+
+    stage('Run') {
+      agent {
+        label 'ec2-jdk11'
+      }
+
+      stages {
+        stage('Check instance') {
+          steps {
+            script {
+              def info = quietSh('''
+                curl -fsS --user "$DHIS2_USERNAME:$DHIS2_PASSWORD" "$BASE_URL/api/system/info" \
+                  | jq -r '.version, (.lastAnalyticsTableGeneration // "never")'
+              ''', true).tokenize('\n')
+              if (info.size() != 2 || !info[0].startsWith('2.')) {
+                error("Couldn't read the DHIS2 version from ${env.BASE_URL}/api/system/info as ${params.DHIS2_USERNAME}. Check INSTANCE_URL and the credentials.")
+              }
+
+              String version = info[0]
+              env.ANALYTICS_MISSING = info[1] == 'never' ? 'true' : 'false'
+              echo "DHIS2 ${version} at ${env.BASE_URL}, analytics last generated: ${info[1]}"
+
+              String branch = params.TEST_BRANCH?.trim()
+              if (!branch) {
+                String versionBranch = 'v' + version.tokenize('.')[1].replaceFirst(/\D.*$/, '')
+                boolean exists = sh(returnStatus: true, script: "git ls-remote --exit-code --heads ${GIT_URL} ${versionBranch}") == 0
+                branch = exists ? versionBranch : 'master'
+              }
+              env.TESTS_BRANCH = branch
+
+              currentBuild.description = "${version}, ${branch}, ${params.RUN_ALL ? 'full' : 'minimal'} run: ${env.BASE_URL}"
+            }
+          }
+        }
+
+        stage('Checkout') {
+          steps {
+            git url: GIT_URL, branch: env.TESTS_BRANCH
+          }
+        }
+
+        // Before anything changes the instance, and outside the catchError of Test, so an image that
+        // doesn't build fails the build instead of being reported as failed tests
+        stage('Build test image') {
+          steps {
+            sh 'docker compose build'
+          }
+        }
+
+        stage('Generate analytics') {
+          when {
+            expression { params.ANALYTICS == 'always' || (params.ANALYTICS == 'if_missing' && env.ANALYTICS_MISSING == 'true') }
+          }
+          steps {
+            script {
+              env.ANALYTICS_TASK = quietSh('''
+                curl -fsS --user "$DHIS2_USERNAME:$DHIS2_PASSWORD" -X POST "$BASE_URL/api/resourceTables/analytics" \
+                  | jq -r '.response.relativeNotifierEndpoint // empty'
+              ''', true).trim()
+              if (!env.ANALYTICS_TASK) {
+                error("Couldn't start analytics table generation")
+              }
+
+              timeout(time: 60, unit: 'MINUTES') {
+                waitUntil(initialRecurrencePeriod: 15000, quiet: true) {
+                  String status = quietSh('''
+                    curl -fsS --user "$DHIS2_USERNAME:$DHIS2_PASSWORD" "$BASE_URL$ANALYTICS_TASK" \
+                      | jq -r 'if any(.[]; .level == "ERROR") then "failed" elif any(.[]; .completed) then "done" else "running" end'
+                  ''', true).trim()
+                  if (status == 'failed') {
+                    error("Analytics table generation failed, see ${env.BASE_URL}${env.ANALYTICS_TASK}")
+                  }
+                  return status == 'done'
+                }
+              }
+              echo 'Analytics tables generated'
+            }
+          }
+        }
+
+        stage('Update apps') {
+          when {
+            expression { params.UPDATE_APPS }
+          }
+          steps {
+            script {
+              quietSh('credentials="$DHIS2_USERNAME:$DHIS2_PASSWORD" url="$BASE_URL" ./scripts/install_app_hub_apps.sh')
+            }
+          }
+        }
+
+        stage('Initialize data') {
+          steps {
+            sh 'npm install axios'
+            script {
+              quietSh("export RUN_ALL=${params.RUN_ALL ? 'true' : 'false'}\n" + '''
+                export CYPRESS_BASE_URL="$BASE_URL"
+                export CYPRESS_LOGIN_USERNAME="$DHIS2_USERNAME"
+                export CYPRESS_LOGIN_PASSWORD="$DHIS2_PASSWORD"
+                echo "RUN_ALL=$RUN_ALL"
+                node ./scripts/initDataScript.js
+              ''')
+            }
+            archiveArtifacts artifacts: 'cypress.env.json'
+            sh 'mkdir -p env_files && mv cypress.env.json env_files/'
+          }
+        }
+
+        stage('Test') {
+          steps {
+            sh "mkdir -p ${ALLURE_RESULTS_DIR} allure-report screenshots"
+            catchError(message: 'Tests failed', buildResult: 'UNSTABLE', stageResult: 'FAILURE', catchInterruptions: false) {
+              script {
+                quietSh('''
+                  echo "Running the $TESTS_BRANCH tests (tags: ${TAGS:-all}) against $BASE_URL as $DHIS2_USERNAME"
+                  LOGIN_USERNAME="$DHIS2_USERNAME" LOGIN_PASSWORD="$DHIS2_PASSWORD" CI_BUILD_ID="$BUILD_NUMBER" \
+                    docker compose up --exit-code-from cypress-tests
+                ''')
+              }
+            }
+          }
+        }
+      }
+
+      post {
+        always {
+          script {
+            allure([
+              includeProperties: true,
+              jdk: '',
+              properties: [
+                [
+                  key: 'allure.results.directory',
+                  value: ALLURE_RESULTS_DIR
+                ]
+              ],
+              reportBuildPolicy: 'ALWAYS',
+              results: [[path: ALLURE_RESULTS_DIR]],
+              report: 'allure/allure-report'
+            ])
+          }
+        }
+      }
+    }
+  }
+}
